@@ -1,6 +1,6 @@
 [project]
 name = "cheerleader"
-version = "0.3.0"
+version = "0.4.0"
 description = "A simple but effective binary analyzer with optional AI"
 readme = "README.md"
 authors = [{ name = "Marco Caimi", email = "mcaimi@redhat.com" }]
@@ -14,8 +14,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-capstone = ["capstone>=5.0"]
+capstone = ["capstone>=5.0,<6"]
 gui = ["dearpygui>=2.3"]
+smda = [
+    "smda>=5.1,<6",
+]
 
 [project.scripts]
 cheerleader = "cheerleader:main"
