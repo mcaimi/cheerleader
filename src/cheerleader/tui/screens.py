@@ -145,7 +145,9 @@ class CFGScreen(Screen):
         n = len(cfg.blocks)
         self.query_one("#cfg-title", Label).update(
             f"[bold]CFG:[/bold]  [cyan]{_esc_markup(cfg.func_name)}[/cyan]"
-            f"  [dim]0x{cfg.func_addr:x}  ·  {n} block{'s' if n != 1 else ''}[/dim]"
+            f"  [dim]0x{cfg.func_addr:x}  ·  {n} block{'s' if n != 1 else ''}"
+            f"  ·  {cfg.source}[/dim]"
+            + (f"  [yellow]{_esc_markup(cfg.note)}[/yellow]" if cfg.note else "")
         )
         self.query_one("#cfg-content", Static).update(_render_cfg(cfg))
 

@@ -5,15 +5,19 @@ from __future__ import annotations
 import re
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
 
 from cheerleader.libs.types import BinaryInfo, DisasmInstruction, N_TYPE, N_SECT
 
-CALL_MNEMONICS = frozenset({"call", "bl", "blx", "blr"})
+if TYPE_CHECKING:
+    from cheerleader.libs.smda_cfg import SmdaAnalysis
+
+CALL_MNEMONICS = frozenset({"call", "callq", "bl", "blx", "blr"})
 _CALL_TARGET_RE = re.compile(r"#?(0x[0-9a-fA-F]+)")
 
 _CFG_TARGET_RE = re.compile(r"#?(0x[0-9a-fA-F]+)")
-_CFG_RET   = frozenset({"ret", "retq", "retn", "eret", "iret", "iretq"})
-_CFG_UNCOND = frozenset({"jmp", "b", "br"})
+_CFG_RET   = frozenset({"ret", "retq", "retn", "eret", "iret", "iretq", "retaa", "retab"})
+_CFG_UNCOND = frozenset({"jmp", "jmpq", "b", "br", "braa", "brab", "braaz", "brabz"})
 _CFG_COND  = frozenset({
     "je", "jne", "jz", "jnz", "jl", "jg", "jle", "jge",
     "ja", "jb", "jae", "jbe", "jc", "jnc", "js", "jns",
@@ -21,6 +25,32 @@ _CFG_COND  = frozenset({
     "cbz", "cbnz", "tbz", "tbnz",
     "loop", "loope", "loopne",
 })
+
+BranchKind = Literal["ret", "jump", "cond"]
+
+
+def branch_kind(mnemonic: str) -> BranchKind | None:
+    """Control-transfer class of *mnemonic*: ``"ret"``, ``"jump"``
+    (unconditional), ``"cond"`` (conditional), or ``None`` for anything
+    that falls through (calls included)."""
+    m = mnemonic.lower()
+    if m in _CFG_RET:
+        return "ret"
+    if m in _CFG_UNCOND:
+        return "jump"
+    if m in _CFG_COND or m.startswith("b."):
+        return "cond"
+    return None
+
+
+def branch_target(op_str: str) -> int | None:
+    """Branch target of a direct branch: the last immediate address in
+    *op_str* (``0x…`` / ``#0x…``; ``tbz w0, #0x3, #0x1000`` → 0x1000), or
+    None for register / memory operands."""
+    if "[" in op_str:
+        return None
+    found = _CFG_TARGET_RE.findall(op_str)
+    return int(found[-1], 16) if found else None
 
 
 @dataclass
@@ -30,9 +60,22 @@ class CallGraph:
     callees: dict[str, list[tuple[str, int]]]        # name → [(callee_name, callee_addr)]
     callers: dict[str, list[tuple[str, int]]]        # name → [(caller_name, caller_addr)]
     _sorted_addrs: list[int] = field(default_factory=list)
+    # Recursive-disassembly result backing exact function extents; None
+    # when the graph was built from the linear listing alone.
+    analysis: SmdaAnalysis | None = None
 
     def func_at(self, addr: int) -> tuple[str, int] | None:
-        """Return (name, start_addr) of the function whose body contains *addr*."""
+        """Return (name, start_addr) of the function whose body contains *addr*.
+
+        With an attached analysis the function is the one whose basic
+        blocks cover *addr*; otherwise (or when no analysed function covers
+        it) the nearest known function start at or below *addr*.
+        """
+        if self.analysis is not None:
+            start = self.analysis.function_start_at(addr)
+            if start is not None:
+                name = self.addr_to_name.get(start, f"sub_{start:x}")
+                return name, start
         sa = self._sorted_addrs
         if not sa:
             return None
@@ -57,6 +100,29 @@ class CallGraph:
         ValueError when *addr* is not a known function start.
         """
         return func_bounds(self._sorted_addrs, addr)
+
+    def function_instrs(
+        self, instrs: list[DisasmInstruction], func_addr: int
+    ) -> list[DisasmInstruction]:
+        """Instructions of the function starting at *func_addr*, taken from
+        the address-sorted listing *instrs*.
+
+        Uses the analysed function's exact instruction set when available
+        (non-contiguous bodies, no trailing padding); falls back to the
+        ``[func_addr, next_func_addr)`` range. Returns [] when *func_addr*
+        is not a known function start.
+        """
+        if self.analysis is not None:
+            members = self.analysis.function_instr_addrs(func_addr)
+            if members:
+                picked = [i for i in instrs if i.addr in members]
+                if picked:
+                    return picked
+        try:
+            _, nxt = self.func_range(func_addr)
+        except ValueError:
+            return []
+        return slice_function_instrs(instrs, func_addr, nxt)
 
 
 def func_bounds(sorted_addrs: list[int], func_addr: int) -> tuple[int, int | None]:
@@ -90,11 +156,16 @@ def slice_function_instrs(
     ]
 
 
+EDGE_KINDS = ("fall", "cond", "jump", "switch", "tail", "ret", "indirect")
+
+
 @dataclass
 class CFGBlock:
     addr: int
     instrs: list[DisasmInstruction]
-    succs: list[tuple[int, str]]            # (target_addr, "fall"|"jump"|"cond"|"ret"|"indirect")
+    # (target_addr, kind) with kind one of EDGE_KINDS. "ret" / "indirect"
+    # carry target 0; "tail" targets lie outside the function.
+    succs: list[tuple[int, str]]
     preds: list[int] = field(default_factory=list)
 
 
@@ -104,6 +175,13 @@ class ControlFlowGraph:
     func_addr: int
     blocks: dict[int, "CFGBlock"]           # start_addr → block
     entry: int
+    source: str = "builtin"                 # "builtin" (linear sweep) | "smda"
+    ext_names: dict[int, str] = field(default_factory=dict)  # tail target → name
+    note: str = ""                          # analysis caveat shown with the graph
+
+    def target_label(self, addr: int) -> str:
+        """Display name for an edge target outside the graph."""
+        return self.ext_names.get(addr, f"0x{addr:x}")
 
 
 def build_cfg(
@@ -121,19 +199,13 @@ def build_cfg(
     # Pass 1 — identify basic-block leaders
     leaders: set[int] = {instrs[0].addr}
     for insn in instrs:
-        m = insn.mnemonic.lower()
-        is_cond  = m in _CFG_COND or m.startswith("b.")
-        is_uncond = m in _CFG_UNCOND
-        is_ret   = m in _CFG_RET
-        if is_cond or is_uncond or is_ret:
+        if branch_kind(insn.mnemonic) is not None:
             fall = insn.addr + insn.size
             if fall in addr_set:
                 leaders.add(fall)
-            tm = _CFG_TARGET_RE.search(insn.op_str)
-            if tm:
-                tgt = int(tm.group(1), 16)
-                if tgt in addr_set:
-                    leaders.add(tgt)
+            tgt = branch_target(insn.op_str)
+            if tgt is not None and tgt in addr_set:
+                leaders.add(tgt)
 
     sorted_leaders = sorted(leaders)
     leader_set = set(sorted_leaders)
@@ -160,23 +232,19 @@ def build_cfg(
         if not block.instrs:
             continue
         last = block.instrs[-1]
-        m = last.mnemonic.lower()
-        is_cond  = m in _CFG_COND or m.startswith("b.")
-        is_uncond = m in _CFG_UNCOND
-        is_ret   = m in _CFG_RET
+        kind = branch_kind(last.mnemonic)
         fall = last.addr + last.size
-        if is_ret:
+        tgt = branch_target(last.op_str)
+        if kind == "ret":
             block.succs.append((0, "ret"))
-        elif is_uncond:
-            tm = _CFG_TARGET_RE.search(last.op_str)
-            if tm:
-                block.succs.append((int(tm.group(1), 16), "jump"))
+        elif kind == "jump":
+            if tgt is not None:
+                block.succs.append((tgt, "jump"))
             else:
                 block.succs.append((0, "indirect"))
-        elif is_cond:
-            tm = _CFG_TARGET_RE.search(last.op_str)
-            if tm:
-                block.succs.append((int(tm.group(1), 16), "cond"))
+        elif kind == "cond":
+            if tgt is not None:
+                block.succs.append((tgt, "cond"))
             if fall in addr_set:
                 block.succs.append((fall, "fall"))
         else:
@@ -193,6 +261,59 @@ def build_cfg(
                             blocks=blocks, entry=instrs[0].addr)
 
 
+def symbol_names(
+    info: BinaryInfo, extra_func_labels: dict[int, str] | None = None
+) -> dict[int, str]:
+    """Function start address → name from section symbols, then exports,
+    then *extra_func_labels*; earlier sources win on conflicts."""
+    addr_to_name: dict[int, str] = {}
+    for sym in info.symbols:
+        if not sym.stab and sym.addr and sym.name and (sym.sym_type & N_TYPE) == N_SECT:
+            addr_to_name.setdefault(sym.addr, sym.name)
+    for exp in info.exports:
+        a, n = exp.get("addr", 0), exp.get("name", "")
+        if a and n:
+            addr_to_name.setdefault(a, n)
+    if extra_func_labels:
+        for a, n in extra_func_labels.items():
+            addr_to_name.setdefault(a, n)
+    return addr_to_name
+
+
+def resolve_cfg(
+    graph: CallGraph,
+    instrs: list[DisasmInstruction],
+    addr: int,
+    *,
+    allow_builtin: bool = True,
+) -> ControlFlowGraph | str:
+    """Control-flow graph of the function containing *addr*.
+
+    Prefers the recursive analysis attached to *graph*; falls back to the
+    linear-sweep builder over the listing *instrs* when there is none, or
+    when it covers no function at *addr* and *allow_builtin* is set.
+    Returns a user-facing message instead of a graph when neither works.
+    """
+    analysis = graph.analysis
+    if analysis is not None:
+        cfg = analysis.cfg_at(addr, listing=instrs, names=graph.addr_to_name)
+        if cfg is not None:
+            return cfg
+        if not allow_builtin:
+            return f"SMDA found no function containing 0x{addr:x}"
+    elif not allow_builtin:
+        return "SMDA analysis unavailable"
+
+    result = graph.func_at(addr)
+    if result is None:
+        return f"No function symbol found at 0x{addr:x} — binary may be stripped"
+    func_name, func_addr = result
+    func_instrs = graph.function_instrs(instrs, func_addr)
+    if not func_instrs:
+        return "No instructions found for this function"
+    return build_cfg(func_instrs, func_name, func_addr)
+
+
 def build_call_graph(
     info: BinaryInfo,
     instrs: list[DisasmInstruction],
@@ -205,17 +326,7 @@ def build_call_graph(
     They are merged after symbols and exports so they don't override
     names already known from the symbol table.
     """
-    addr_to_name: dict[int, str] = {}
-    for sym in info.symbols:
-        if not sym.stab and sym.addr and sym.name and (sym.sym_type & N_TYPE) == N_SECT:
-            addr_to_name.setdefault(sym.addr, sym.name)
-    for exp in info.exports:
-        a, n = exp.get("addr", 0), exp.get("name", "")
-        if a and n:
-            addr_to_name.setdefault(a, n)
-    if extra_func_labels:
-        for a, n in extra_func_labels.items():
-            addr_to_name.setdefault(a, n)
+    addr_to_name = symbol_names(info, extra_func_labels)
 
     graph = CallGraph(
         addr_to_name=addr_to_name,

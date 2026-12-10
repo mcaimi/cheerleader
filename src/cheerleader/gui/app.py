@@ -63,6 +63,8 @@ from cheerleader.gui.const import (
     DLG_OPEN,
     EDITOR_WIN_H,
     EDITOR_WIN_W,
+    CFG_ENGINE_ITEMS,
+    CFG_ENGINE_MENU,
     ENGINE_ITEMS,
     ENGINE_MENU,
     FONT_CANDIDATES,
@@ -733,6 +735,30 @@ def _mark_engine_items() -> None:
         )
 
 
+def _cfg_engine_menu_pick(value: str):
+    """Disassembler ▸ CFG engine submenu callback factory."""
+
+    def _pick(*_args) -> None:
+        disasm.set_cfg_engine_override(value)
+        _mark_cfg_engine_items()
+
+    return _pick
+
+
+def _mark_cfg_engine_items() -> None:
+    """CFG engine radio state: "● " on the active choice; SMDA grayed
+    while the package is not installed. Auto shows what it resolves to."""
+    active = disasm.cfg_engine_override()
+    for label, value, tag in CFG_ENGINE_ITEMS:
+        if value == "auto":
+            label = disasm.cfg_engine_label() if active == "auto" else label
+        dpg.configure_item(
+            tag,
+            label=f"● {label}" if value == active else label,
+            enabled=disasm.cfg_engine_available(value),
+        )
+
+
 def _editor_menu_opener(app: GuiApp):
     """Tools → Hex Editor… callback: open the editor for the loaded file.
 
@@ -995,6 +1021,17 @@ def build_shell(app: GuiApp) -> int | str:
                         callback=_engine_menu_pick(app, value),
                     )
             _mark_engine_items()
+
+            # CFG engine radio submenu: process-global, read by newly
+            # opened disassembly views (control-flow + call graphs).
+            with dpg.menu(label="CFG engine", tag=CFG_ENGINE_MENU):
+                for label, value, tag in CFG_ENGINE_ITEMS:
+                    dpg.add_menu_item(
+                        label=label,
+                        tag=tag,
+                        callback=_cfg_engine_menu_pick(value),
+                    )
+            _mark_cfg_engine_items()
 
         with dpg.menu(label="Tools"):
             dpg.add_menu_item(

@@ -65,11 +65,15 @@ COL_DIFF: Color = (255, 100, 100, 255)
 COL_ENTRY: Color = (255, 230, 120, 255)  # entry-block title bar
 COL_GRID_BG: Color = (24, 24, 30, 255)
 COL_GRID_LINE: Color = (36, 36, 44, 255)
+COL_MAGENTA: Color = (220, 130, 240, 255)
+COL_CYAN: Color = (100, 210, 220, 255)
 
 EDGE_COLORS: dict[str, Color] = {
     "fall": COL_GREEN,
     "cond": COL_YELLOW,
     "jump": COL_BLUE,
+    "switch": COL_MAGENTA,
+    "tail": COL_CYAN,
     "indirect": COL_DIM,
     "ret": COL_RED,
 }

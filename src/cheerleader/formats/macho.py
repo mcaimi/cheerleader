@@ -249,8 +249,30 @@ def _parse_symtab(
     return syms
 
 
-def _parse_exports_trie(data: bytes, off: int, size: int) -> list[dict]:
-    """Walk the exports trie and return exported symbol entries."""
+EXPORT_SYMBOL_FLAGS_KIND_MASK = 0x03
+EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE = 0x02
+EXPORT_SYMBOL_FLAGS_REEXPORT = 0x08
+
+
+def _image_base(segments: list[Segment]) -> int:
+    """VM address of the Mach-O header: the segment mapping file offset 0
+    with file content (``__TEXT``; ``__PAGEZERO`` has none)."""
+    for seg in segments:
+        if seg.fileoff == 0 and seg.filesize > 0:
+            return seg.vmaddr
+    return 0
+
+
+def _parse_exports_trie(
+    data: bytes, off: int, size: int, image_base: int = 0
+) -> list[dict]:
+    """Walk the exports trie and return exported symbol entries.
+
+    Trie values are offsets from the Mach-O header; ``addr`` is reported
+    as a VM address (*image_base* + offset). Absolute symbols keep their
+    literal value; re-exports have no address in this image (``None``).
+    For stub-and-resolver entries the stub is reported.
+    """
     exports: list[dict] = []
     trie = data[off : off + size]
 
@@ -260,7 +282,16 @@ def _parse_exports_trie(data: bytes, off: int, size: int) -> list[dict]:
         terminal_sz, n = _read_uleb128(trie, node_off)
         if terminal_sz != 0:
             flags, n2 = _read_uleb128(trie, node_off + n)
-            addr, _ = _read_uleb128(trie, node_off + n + n2)
+            addr: int | None
+            if flags & EXPORT_SYMBOL_FLAGS_REEXPORT:
+                addr = None  # payload is (dylib ordinal, imported name)
+            else:
+                value, _ = _read_uleb128(trie, node_off + n + n2)
+                kind = flags & EXPORT_SYMBOL_FLAGS_KIND_MASK
+                if kind == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE:
+                    addr = value
+                else:
+                    addr = image_base + value
             exports.append({"name": prefix, "addr": addr, "flags": flags})
         child_count = (
             trie[node_off + terminal_sz + n]
@@ -550,6 +581,7 @@ def parse(path: str, slice_index: int = 0) -> MachOInfo:
         flags=flags,
         ncmds=ncmds,
         slice_offset=arch_offset,
+        slice_size=arch_size,
     )
 
     lc_off = arch_offset + hdr_sz
@@ -683,7 +715,9 @@ def parse(path: str, slice_index: int = 0) -> MachOInfo:
         info.symbols = _parse_symtab(data, symoff, nsyms, stroff, strsize, is64, endian)
 
     if exports_trie_off and exports_trie_size:
-        info.exports = _parse_exports_trie(data, exports_trie_off, exports_trie_size)
+        info.exports = _parse_exports_trie(
+            data, exports_trie_off, exports_trie_size, _image_base(info.segments)
+        )
 
     if chained_fixups_lc_off:
         info.chained_fixups = _parse_chained_fixups(

@@ -39,6 +39,16 @@ def main() -> None:
         dest="disasm_engine",
         help="disassembly backend (default: objdump)",
     )
+    parser.add_argument(
+        "--cfg-engine",
+        choices=("auto", "smda", "builtin"),
+        default="auto",
+        dest="cfg_engine",
+        help=(
+            "control-flow / call-graph analysis: smda (recursive disassembly), "
+            "builtin (linear sweep), or auto = smda when installed (default: auto)"
+        ),
+    )
     args = parser.parse_args()
 
     if args.disasm_engine == "capstone":
@@ -49,6 +59,17 @@ def main() -> None:
                 "Error: capstone is not installed.\n"
                 "Install it with:  uv pip install 'cheerleader[capstone]'\n"
                 "Or use the default objdump backend:  --disasm-engine=objdump"
+            )
+            sys.exit(1)
+
+    if args.cfg_engine == "smda":
+        from cheerleader.libs.smda_cfg import smda_available
+
+        if not smda_available():
+            print(
+                "Error: smda is not installed.\n"
+                "Install it with:  uv pip install 'cheerleader[smda]'\n"
+                "Or use:  --cfg-engine=auto  (falls back to the builtin analysis)"
             )
             sys.exit(1)
 
@@ -75,5 +96,6 @@ def main() -> None:
         hex_mode=args.hex,
         hex_compare=args.hex_compare,
         disasm_engine=args.disasm_engine,
+        cfg_engine=args.cfg_engine,
     )
     app.run()

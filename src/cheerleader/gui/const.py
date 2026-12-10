@@ -91,6 +91,16 @@ ENGINE_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("Capstone", "capstone", MI_ENGINE_CAPSTONE),
     ("objdump", "objdump", MI_ENGINE_OBJDUMP),
 )
+CFG_ENGINE_MENU = "gui-cfg-engine-menu"
+MI_CFG_AUTO = "gui-mi-cfg-auto"
+MI_CFG_SMDA = "gui-mi-cfg-smda"
+MI_CFG_BUILTIN = "gui-mi-cfg-builtin"
+CFG_ENGINE_ITEMS: tuple[tuple[str, str, str], ...] = (
+    # (label, override value, menu-item tag)
+    ("Auto", "auto", MI_CFG_AUTO),
+    ("SMDA (recursive)", "smda", MI_CFG_SMDA),
+    ("Builtin (linear sweep)", "builtin", MI_CFG_BUILTIN),
+)
 
 # Floating tool windows. Tags are namespaced per tool:
 # gui-tool-{ns} / gui-tool-{ns}-content / gui-tool-{ns}-status.
