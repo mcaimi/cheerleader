@@ -52,6 +52,18 @@ def test_parse_each_slice(tmp_path) -> None:
     assert (arm.arch, arm.slice_offset) == ("arm64", 0x2000)
 
 
+def test_parse_records_slice_size(tmp_path) -> None:
+    """slice_size bounds the slice handed to whole-slice analysers."""
+    payloads = (b"x86 payload", b"arm payload")
+    path = write_fat(tmp_path / "fat.bin", payloads)
+    x86, arm = parse(path, slice_index=0), parse(path, slice_index=1)
+    assert x86.slice_size == len(thin_macho(payloads[0], CPU_X86_64, 3))
+    assert arm.slice_size == len(thin_macho(payloads[1]))
+    thin = tmp_path / "thin.bin"
+    thin.write_bytes(thin_macho(b"x"))
+    assert parse(str(thin)).slice_size == thin.stat().st_size
+
+
 def test_strings_read_the_selected_slice(tmp_path) -> None:
     """Offsets are slice-relative in the load commands: the scan must add
     slice_offset (even slice 0 of a fat file starts past the fat header)."""

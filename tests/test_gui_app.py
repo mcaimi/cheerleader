@@ -143,6 +143,10 @@ def test_build_shell_minimal(dpg_context) -> None:
         "● Auto",
         "Capstone",
         "objdump",
+        "CFG engine",
+        "Auto",
+        "SMDA (recursive)",
+        "● Builtin (linear sweep)",  # pinned by the conftest fixture
         "Tools",
         "Hex Editor…",
         "Hex Compare…",
