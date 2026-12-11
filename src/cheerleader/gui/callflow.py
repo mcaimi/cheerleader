@@ -328,7 +328,9 @@ class CFGController(ReadOnlyController):
                     shape=dpg.mvNode_PinShape_CircleFilled,
                 ):
                     dpg.add_text(
-                        self._edge_label(addr, tgt, etype, block_num),
+                        self._edge_label(
+                            addr, tgt, etype, block_num, cfg.ext_names.get(tgt)
+                        ),
                         color=edge_color(etype),
                     )
                 if tgt in cfg.blocks and etype not in ("ret", "indirect"):
@@ -344,19 +346,32 @@ class CFGController(ReadOnlyController):
             dpg.bind_item_theme(link, theme)
             self._links[link] = (pin, in_pin, etype)
 
+        note = f"  ·  {cfg.note}" if cfg.note else ""
         dpg.set_value(
             self.status_tag,
-            f"{len(cfg.blocks)} blocks  ·  read-only (nodes fixed)  ·  "
+            f"{len(cfg.blocks)} blocks  ·  {cfg.source}{note}  ·  read-only (nodes fixed)  ·  "
             "drag canvas to pan  ·  wheel zooms  ·  Esc close",
         )
 
     @staticmethod
-    def _edge_label(src: int, tgt: int, etype: str, block_num: dict[int, int]) -> str:
-        """Output-pin label: plain for target-less edges, annotated else."""
+    def _edge_label(
+        src: int,
+        tgt: int,
+        etype: str,
+        block_num: dict[int, int],
+        ext_name: str | None = None,
+    ) -> str:
+        """Output-pin label: plain for target-less edges, annotated else;
+        *ext_name* names a target outside the function (tail jumps)."""
         if etype in ("ret", "indirect"):
             return etype
         tgt_num = block_num.get(tgt)
-        tgt_s = f"Block #{tgt_num}" if tgt_num else f"0x{tgt:x} (external)"
+        if tgt_num:
+            tgt_s = f"Block #{tgt_num}"
+        elif ext_name:
+            tgt_s = f"{ext_name} (external)"
+        else:
+            tgt_s = f"0x{tgt:x} (external)"
         back = " (back-edge)" if tgt <= src and tgt in block_num else ""
         return f"{etype} → {tgt_s}{back}"
 
@@ -478,7 +493,7 @@ def open_cfg(
     n = len(cfg.blocks)
     title = (
         f"CFG — {cfg.func_name}{arch_suffix(info)}"
-        f"  ·  {n} block{'s' if n != 1 else ''}"
+        f"  ·  {n} block{'s' if n != 1 else ''}  ·  {cfg.source}"
     )
     ns, window, content, status_tag = build_tool_window(
         app, title, TABLE_WIN_W, TABLE_WIN_H

@@ -15,11 +15,12 @@ from textual.worker import Worker, get_current_worker
 from rich.markup import escape
 from rich.text import Text
 
+from cheerleader.libs import smda_cfg
 from cheerleader.libs.cfg import (
     CallGraph,
     build_call_graph,
-    build_cfg,
     func_bounds,
+    resolve_cfg,
     slice_function_instrs,
 )
 from cheerleader.libs.disasm import disassemble_all_sections, disassemble_section, extract_strings
@@ -491,7 +492,12 @@ def _format_update(node_name: str, data: Any) -> list[str]:
 class FuncReversingTab(StatusMixin, TabPane):
     STATUS_ID = "funcrev-status"
 
-    def __init__(self, env_file: str | None = None, disasm_engine: str = "objdump") -> None:
+    def __init__(
+        self,
+        env_file: str | None = None,
+        disasm_engine: str = "objdump",
+        cfg_engine: str = "auto",
+    ) -> None:
         super().__init__("Function Reversing", id="tab-funcrev")
         self._info: BinaryInfo | None = None
         self._table: DataTable | None = None
@@ -502,6 +508,7 @@ class FuncReversingTab(StatusMixin, TabPane):
         self._sorted_func_addrs: list[int] = []
         self._env_file: str = env_file or ".env"
         self._disasm_engine = disasm_engine
+        self._cfg_engine = cfg_engine
         self._agent = None
         self._current_func_name: str | None = None
         self._current_func_instrs: list[DisasmInstruction] = []
@@ -543,7 +550,14 @@ class FuncReversingTab(StatusMixin, TabPane):
                 self._set_status, "[red]No executable sections found[/red]"
             )
             return
-        graph = build_call_graph(info, instrs, extra_func_labels=func_labels)
+        graph: CallGraph | None = None
+        if smda_cfg.use_smda(self._cfg_engine, info):
+            self.app.call_from_thread(self._set_status, "Analysing functions with SMDA…")
+            analysis = smda_cfg.analyze(info)
+            if isinstance(analysis, smda_cfg.SmdaAnalysis):
+                graph = analysis.call_graph(info, extra_func_labels=func_labels)
+        if graph is None:
+            graph = build_call_graph(info, instrs, extra_func_labels=func_labels)
         self.app.call_from_thread(self._populate_functions, instrs, graph)
 
     def _populate_functions(
@@ -579,7 +593,8 @@ class FuncReversingTab(StatusMixin, TabPane):
         for addr, name in sorted_funcs:
             lv.append(ListItem(Label(f" {name}")))
 
-        self._set_status(f"{len(self._functions)} functions identified")
+        source = "SMDA" if graph.analysis is not None else "symbols + call targets"
+        self._set_status(f"{len(self._functions)} functions identified [dim]({source})[/dim]")
 
     @on(ListView.Selected, "#funcrev-func-list")
     def _func_picked(self, event: ListView.Selected) -> None:
@@ -589,11 +604,16 @@ class FuncReversingTab(StatusMixin, TabPane):
             self._show_function(name, addr)
 
     def _show_function(self, name: str, addr: int) -> None:
-        try:
-            _, next_addr = func_bounds(self._sorted_func_addrs, addr)
-        except ValueError:
-            return
-        func_instrs = slice_function_instrs(self._instrs, addr, next_addr)
+        graph = self._call_graph
+        func_instrs: list[DisasmInstruction] = []
+        if graph is not None and graph.analysis is not None:
+            func_instrs = graph.function_instrs(self._instrs, addr)
+        if not func_instrs:
+            try:
+                _, next_addr = func_bounds(self._sorted_func_addrs, addr)
+            except ValueError:
+                return
+            func_instrs = slice_function_instrs(self._instrs, addr, next_addr)
         self._current_func_name = name
         self._current_func_instrs = func_instrs
         t = self._table
@@ -701,7 +721,7 @@ class FuncReversingTab(StatusMixin, TabPane):
 class DisasmTab(StatusMixin, TabPane):
     STATUS_ID = "disasm-status"
 
-    def __init__(self, disasm_engine: str = "objdump") -> None:
+    def __init__(self, disasm_engine: str = "objdump", cfg_engine: str = "auto") -> None:
         super().__init__("Disasm", id="tab-disasm")
         self._info: BinaryInfo | None = None
         self._sections: list[tuple[str, str]] = []
@@ -710,6 +730,13 @@ class DisasmTab(StatusMixin, TabPane):
         self._instrs: list[DisasmInstruction] = []
         self._call_graph: CallGraph | None = None
         self._disasm_engine = disasm_engine
+        self._cfg_engine = cfg_engine
+        # Whole-binary SMDA call graph (with its analysis attached); shared
+        # by every section's listing once the analysis lands.
+        self._smda_graph: CallGraph | None = None
+        self._analysis_running = False
+        self._analysis_msg = ""  # status suffix: progress / result / failure
+        self._status_base = ""
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="disasm-body"):
@@ -729,6 +756,9 @@ class DisasmTab(StatusMixin, TabPane):
     def load(self, info: BinaryInfo) -> None:
         self._info = info
         self._sections = []
+        self._smda_graph = None
+        self._analysis_running = False
+        self._analysis_msg = ""
         lv = self._list
         if lv is None:
             return
@@ -760,13 +790,55 @@ class DisasmTab(StatusMixin, TabPane):
         if self._info is None:
             return
         self.app.call_from_thread(self._set_status, f"Disassembling {seg},{sect}…")
-        instrs = disassemble_section(self._info, seg, sect, engine=self._disasm_engine)
-        graph = build_call_graph(self._info, instrs) if instrs else None
+        info = self._info
+        instrs = disassemble_section(info, seg, sect, engine=self._disasm_engine)
+        graph = build_call_graph(info, instrs) if instrs else None
         self.app.call_from_thread(self._populate, seg, sect, instrs, graph)
+        if not instrs or self._smda_graph is not None:
+            return
+        if not smda_cfg.use_smda(self._cfg_engine, info):
+            return
+        self.app.call_from_thread(self._set_analysis, True, "SMDA analysing…")
+        result = smda_cfg.analyze(info)
+        smda_graph = (
+            result.call_graph(info) if isinstance(result, smda_cfg.SmdaAnalysis) else None
+        )
+        self.app.call_from_thread(self._apply_analysis, info, result, smda_graph)
+
+    def _set_analysis(self, running: bool, msg: str) -> None:
+        self._analysis_running = running
+        self._analysis_msg = msg
+        self._refresh_status()
+
+    def _apply_analysis(
+        self,
+        info: BinaryInfo,
+        result: smda_cfg.SmdaAnalysis | str,
+        smda_graph: CallGraph | None,
+    ) -> None:
+        if info is not self._info:
+            return  # a newer slice was loaded meanwhile
+        if smda_graph is None:
+            self._set_analysis(False, f"[yellow]{escape(str(result))}[/yellow]")
+            return
+        assert isinstance(result, smda_cfg.SmdaAnalysis)
+        self._smda_graph = smda_graph
+        if self._instrs:
+            self._call_graph = smda_graph
+        msg = f"SMDA: {result.num_functions:,} functions"
+        if result.note:
+            msg += f" [yellow]({escape(result.note)})[/yellow]"
+        self._set_analysis(False, msg)
+
+    def _refresh_status(self) -> None:
+        if not self._status_base:
+            return
+        suffix = f"  [dim]│[/dim]  {self._analysis_msg}" if self._analysis_msg else ""
+        self._set_status(self._status_base + suffix)
 
     def _populate(self, seg: str, sect: str, instrs: list, graph) -> None:
         self._instrs = instrs
-        self._call_graph = graph
+        self._call_graph = (self._smda_graph or graph) if instrs else graph
         t = self._table
         if t is None:
             return
@@ -788,10 +860,11 @@ class DisasmTab(StatusMixin, TabPane):
             b"".join(insn.raw for insn in instrs),
             instrs[0].addr if instrs else 0,
         )
-        self._set_status(
+        self._status_base = (
             f"[dim]{seg},{sect}[/dim]  {len(instrs):,} instructions"
             "  [dim]c → call flow   f → cfg   h → hex view[/dim]"
         )
+        self._refresh_status()
 
     def on_key(self, event) -> None:
         if not self.has_focus_within:
@@ -809,47 +882,51 @@ class DisasmTab(StatusMixin, TabPane):
     def _toggle_hex(self) -> None:
         self._hex_pane.toggle()
 
-    def _open_cfg(self) -> None:
+    def _cursor_addr(self) -> int | None:
+        """Address of the selected instruction row, or None after
+        explaining why there is none."""
         if self._call_graph is None or self._table is None:
             self.app.notify("Disassemble a section first", timeout=3)
-            return
+            return None
         row = self._table.cursor_row
         if row < 0 or row >= len(self._instrs):
             self.app.notify("Select an instruction row", timeout=2)
+            return None
+        return self._instrs[row].addr
+
+    def _open_cfg(self) -> None:
+        addr = self._cursor_addr()
+        if addr is None or self._call_graph is None:
             return
-        addr = self._instrs[row].addr
-        result = self._call_graph.func_at(addr)
-        if result is None:
+        forced = self._cfg_engine == "smda"
+        if forced and self._smda_graph is None:
             self.app.notify(
-                f"No function symbol at 0x{addr:x} — binary may be stripped",
+                "SMDA analysis still running — try again shortly"
+                if self._analysis_running
+                else f"SMDA unavailable: {self._analysis_msg or 'no analysis'}",
                 timeout=4,
             )
             return
-        func_name, func_addr = result
-        _, next_func_addr = self._call_graph.func_range(func_addr)
-        func_instrs = slice_function_instrs(self._instrs, func_addr, next_func_addr)
-        if not func_instrs:
-            self.app.notify("No instructions found for this function", timeout=3)
+        result = resolve_cfg(self._call_graph, self._instrs, addr, allow_builtin=not forced)
+        if isinstance(result, str):
+            if self._analysis_running:
+                result += " (SMDA analysis still running)"
+            self.app.notify(result, timeout=4)
             return
-
-        cfg = build_cfg(func_instrs, func_name, func_addr)
-        self.app.push_screen(CFGScreen(cfg))
+        if result.source == "builtin" and self._analysis_running:
+            result.note = "SMDA analysis still running — linear-sweep CFG shown"
+        self.app.push_screen(CFGScreen(result))
 
     def _open_call_flow(self) -> None:
-        if self._call_graph is None or self._table is None:
-            self.app.notify("Disassemble a section first", timeout=3)
+        addr = self._cursor_addr()
+        if addr is None or self._call_graph is None:
             return
-        row = self._table.cursor_row
-        if row < 0 or row >= len(self._instrs):
-            self.app.notify("Select an instruction row", timeout=2)
-            return
-        addr = self._instrs[row].addr
         result = self._call_graph.func_at(addr)
         if result is None:
-            self.app.notify(
-                f"No function symbol found at 0x{addr:x} — binary may be stripped",
-                timeout=4,
-            )
+            msg = f"No function symbol found at 0x{addr:x} — binary may be stripped"
+            if self._analysis_running:
+                msg += " (SMDA analysis still running)"
+            self.app.notify(msg, timeout=4)
             return
         func_name, _ = result
         self.app.push_screen(CallFlowScreen(self._call_graph, func_name))

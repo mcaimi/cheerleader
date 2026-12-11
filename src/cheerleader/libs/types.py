@@ -157,6 +157,7 @@ class BinaryInfo:
     bits: int = 0
     file_type: str = "?"
     slice_offset: int = 0          # absolute file offset of this slice; 0 for non-fat
+    slice_size: int = 0            # byte length of this slice; 0 = to end of file
     segments: list[Segment] = field(default_factory=list)
     libraries: list[Library] = field(default_factory=list)
     symbols: list[Symbol] = field(default_factory=list)

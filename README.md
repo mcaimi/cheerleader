@@ -25,6 +25,7 @@ Python and all dependencies are managed by `uv`; no manual `pip install` is need
 git clone <repo>
 cd cheerleader
 uv sync
+uv sync --extra smda    # optional: SMDA recursive CFG / call-graph recovery
 ```
 
 ---
@@ -47,6 +48,10 @@ uv run cheerleader ./MyApp.app/Contents/MacOS/MyApp
 uv run cheerleader /usr/bin/ls
 uv run cheerleader /lib/x86_64-linux-gnu/libc.so.6
 uv run cheerleader ./myprogram
+
+# CFG / call-graph engine
+uv run cheerleader ./myprogram --cfg-engine=smda                # require SMDA
+uv run cheerleader ./myprogram --cfg-engine=builtin             # linear sweep only
 
 # Hex modes
 uv run cheerleader ./myprogram --hex                            # hex editor
@@ -127,7 +132,7 @@ row for call flow, CFG, *Show in hex editor* and *Copy address*. Press
 **call flow** tree for the enclosing function (click a callee/caller to
 drill in, `b` to go back) or `f` to open its **CFG** — a read-only node
 graph (dpg Node Editor): one block per node with its instructions, one
-colored link per jump/fall-through edge (fall/cond/jump/ret/indirect),
+colored link per jump/fall-through edge (fall/cond/jump/switch/tail/ret/indirect),
 back-edge and external-target annotations, a minimap for large graphs;
 nodes are fixed and the topology can't be broken. Both are independent
 floating windows that keep their snapshot even if the Disassembly window
@@ -194,25 +199,37 @@ and differing bytes red, exactly like the terminal UI.
 
 ## Standalone build
 
-Build a single-file CLI that bundles the application **and** every dependency
-(including the optional [capstone](https://pypi.org/project/capstone) backend):
+Build single-file executables that bundle the application **and** every
+dependency (including the optional [capstone](https://pypi.org/project/capstone)
+backend). Four variants are available:
 
-```sh
-make standalone
-```
+| Target | Artifact | Entry point | Bundled extras |
+| --- | --- | --- | --- |
+| `make standalone` | `dist/cheerleader` | TUI / CLI | capstone |
+| `make standalone-full` | `dist/cheerleader-full` | TUI / CLI | capstone, [SMDA](https://github.com/danielplohmann/smda) |
+| `make standalone-gui` | `dist/cheerleader-gui` | GUI | capstone, Dear PyGui |
+| `make standalone-gui-full` | `dist/cheerleader-gui-full` | GUI | capstone, Dear PyGui, SMDA |
 
-This produces:
+`make standalone-all` builds all four. Each variant uses its own staging
+directory (`.build/<artifact>/`) and only replaces its own outputs, so they
+can be built side by side. Every build also produces:
 
 | Artifact | Description |
 | --- | --- |
-| `dist/cheerleader` | Standalone CLI ([shiv](https://pypi.org/project/shiv) zipapp) |
 | `dist/skills/` | AI agent skills, auto-discovered next to the binary |
 | `dist/env.template` | Template for the optional AI configuration (`.env`) |
-| `dist/cheerleader-<version>-<platform>.tar.gz` | All of the above, tarred for distribution |
+| `dist/<artifact>-<version>-<platform>.tar.gz` | The executable plus the above, tarred for distribution |
 
-**Host requirement:** `python3 >= 3.11` on `PATH` — no `uv`, `pip`, or
-virtualenv needed. On first run the zipapp unpacks itself into `~/.shiv`
-(a writable `$HOME` is required).
+The executables are [shiv](https://pypi.org/project/shiv) zipapps.
+
+**Host requirement:** the Python *minor version the artifact was built for*
+on `PATH` (`python3.11` by default) — no `uv`, `pip`, or virtualenv needed.
+Bundled compiled wheels (pydantic-core, lief, dearpygui, …) only load on
+that CPython version, so the artifact's shebang names it explicitly. Build
+for the host's interpreter with `PYTHON`, e.g. `make standalone-full
+PYTHON=3.12`. Artifacts only run on the platform (OS / CPU) they were built
+on. On first run the zipapp unpacks itself into `~/.shiv` (a writable
+`$HOME` is required).
 
 ```sh
 ./dist/cheerleader /usr/bin/ls
@@ -233,8 +250,9 @@ Notes:
   with the standalone binary it automatically falls back to the `skills/`
   directory next to the executable.
 
-Smoke-test the artifact with `make standalone-test`, or launch the full TUI
-in a pty with `make standalone-tui-test`.
+Smoke-test a CLI artifact with `make standalone-test`, or launch the full TUI
+in a pty with `make standalone-tui-test`; both default to `dist/cheerleader`
+and take `STANDALONE_BIN=cheerleader-full` for the SMDA variant.
 
 ---
 
@@ -546,14 +564,32 @@ Edge types and their colours:
 | `fall`     | green  | Sequential execution after a conditional branch       |
 | `cond`     | yellow | Taken branch of a conditional (`je`, `cbz`, …)        |
 | `jump`     | blue   | Unconditional jump (`jmp`, `b`)                       |
+| `switch`   | magenta | Resolved jump-table target of an indirect jump (SMDA) |
+| `tail`     | cyan   | Jump to another function (tail call), shown by name   |
 | `ret`      | red    | Return instruction — no successor                     |
-| `indirect` | dim    | Branch through a register (`br x8`, `jmp rax`)       |
+| `indirect` | dim    | Unresolved branch through a register (`br x8`, `jmp rax`) |
 
 Back-edges (jumps to a block with a lower address — typical of loops) are annotated with `(back-edge)`.
 
 Each block header lists its predecessor block numbers (`← from #N, #M, …`) so you can trace how control arrives without scrolling.
 
-> **Note:** the CFG is built for the function that contains the selected instruction. Function boundaries are derived from the symbol table, so stripped binaries will show the entire section as one large function.
+The title shows which engine built the graph (`smda` or `builtin`).
+
+#### CFG engines
+
+| Engine    | Flag                    | How functions and blocks are found |
+|-----------|-------------------------|------------------------------------|
+| `auto`    | default                 | `smda` when installed and the architecture is supported, else `builtin` |
+| `smda`    | `--cfg-engine=smda`     | [SMDA](https://github.com/danielplohmann/smda) recursive disassembly of the whole binary: function discovery without symbols, exact (possibly non-contiguous) function extents, resolved jump tables, tail-call detection |
+| `builtin` | `--cfg-engine=builtin`  | Linear sweep over the listed section; function boundaries come from the symbol table (`[start, next symbol)`) |
+
+SMDA is an optional extra (`uv sync --extra smda`, or `uv pip install 'cheerleader[smda]'`). It supports x86 / x86-64, AArch64 and 32-bit ARM in Mach-O (including the selected fat slice) and ELF; other architectures (RISC-V, MIPS, …) fall back to `builtin` under `auto`.
+
+The analysis runs once per binary/slice in a background thread after the first section listing appears, and is cached. When it lands, both the call-flow panel (`c`) and the CFG (`f`) use it, and the **Function Reversing** tab lists the functions SMDA discovered and shows their exact instructions. Until then, `auto` serves the builtin graph (the CFG title notes the analysis is still running); `smda` asks you to retry. The Disasm status bar shows the analysis state (`SMDA analysing…`, `SMDA: N functions`, or the reason it is unavailable).
+
+In the GUI, the engine is chosen under **Disassembler ▸ CFG engine** and applies to newly opened Disassembly windows; `Esc` in a Disassembly window cancels a running analysis.
+
+> **Note:** with the `builtin` engine, stripped binaries have no function boundaries, so `c` / `f` report that no function symbol was found. The `smda` engine discovers functions without symbols.
 
 ---
 
@@ -574,6 +610,7 @@ src/cheerleader/
 │   ├── types.py             # Shared dataclasses (BinaryInfo, Section, Symbol, …)
 │   ├── disasm.py            # Format-agnostic disassembly + string extraction
 │   ├── cfg.py               # Call graph + control flow graph builders
+│   ├── smda_cfg.py          # SMDA-backed CFG / call graph (optional extra)
 │   ├── objdump.py           # External objdump / llvm-objdump backend
 │   └── hexdoc.py            # Paged hex document, edit overlay, diff kernel
 ├── tui/
@@ -841,6 +878,14 @@ Seeds a function address map from `N_SECT`-typed symbols and export entries, the
 
 Four-pass basic-block builder: (1) identify leaders from branch targets and post-branch instructions, (2) group instructions into `CFGBlock`s, (3) compute successor edges (`fall`, `cond`, `jump`, `ret`, `indirect`), (4) back-fill predecessor lists. The CFG screen renders blocks in BFS order from the entry block.
 
+### `cfg.resolve_cfg(graph, instrs, addr, *, allow_builtin=True)`
+
+Shared entry point used by the TUI and GUI. Uses the SMDA analysis attached to `graph` (`CallGraph.analysis`) when present; otherwise, or when SMDA covers no function at `addr` and `allow_builtin` is set, slices the function out of the listing and calls `build_cfg`. Returns a `ControlFlowGraph` or a user-facing message string.
+
+### `smda_cfg.analyze(info)`
+
+Runs SMDA over the binary (for a fat Mach-O, over the selected slice's bytes) and returns an `SmdaAnalysis`, or a reason string when SMDA is missing, the architecture is unsupported, or the analysis fails. Results are cached per (file, slice, mtime, size); concurrent callers share one run. `SmdaAnalysis.cfg_at(addr)` converts the covering function into a `ControlFlowGraph` (edge kinds derived from SMDA's block successors and the block's last instruction; listing instructions are reused so the graph keeps the listing engine's syntax), and `SmdaAnalysis.call_graph(info)` builds a whole-binary `CallGraph` from SMDA's code references.
+
 ### `hexdoc.HexDocument`
 
 Paged, lazily-read view of a file's bytes shared by the TUI and GUI hex views: 64 KiB pages read on demand (LRU-capped), a sparse overlay of pending edits (`{offset: byte}`), undo, save, and chunked background search with cancel/progress callbacks. The same module hosts the compare kernel: `compute_diff_blocks` (block-aligned differing offsets, 8-byte blocks) and `iter_diff` (streaming two-document diff) used by the side-by-side hex compare in both front-ends.
@@ -855,6 +900,7 @@ Paged, lazily-read view of a file's bytes shared by the TUI and GUI hex views: 6
 | `capstone`  | Cross-platform disassembly engine (x86, ARM, ARM64, RISC-V) |
 | `rich`      | Rich text rendering (pulled in by textual)                  |
 | `dearpygui` | Optional native GUI front-end (`cheerleader[gui]` extra)    |
+| `smda`      | Optional recursive CFG / call-graph recovery (`cheerleader[smda]` extra; pulls in `lief`) |
 
 The parser cores (`macho.py`, `elf.py`) use only Python stdlib (`struct`, `os`, `dataclasses`, `enum`). `capstone` is imported lazily inside `disassemble_section()` so all other features work even without it. `dearpygui` is an optional extra (`uv sync --extra gui`) — everything TUI-side runs without it.
 

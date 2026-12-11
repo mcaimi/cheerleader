@@ -212,8 +212,8 @@ def test_graph_windows_are_per_slice(dpg_context, tmp_path) -> None:
         [
             "Call flow — _main [arm64]",
             "Call flow — _main [x86_64]",
-            "CFG — _loop [arm64]  ·  4 blocks",
-            "CFG — _loop [x86_64]  ·  4 blocks",
+            "CFG — _loop [arm64]  ·  4 blocks  ·  builtin",
+            "CFG — _loop [x86_64]  ·  4 blocks  ·  builtin",
         ]
     )
 

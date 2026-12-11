@@ -306,10 +306,10 @@ def test_cfg_window_built(dpg_context) -> None:
     ctl = tool.controller
     assert ctl.view_kind == "cfg" and ctl.func_name == "_loop"
     assert (
-        dpg.get_item_configuration(tool.window)["label"] == "CFG — _loop  ·  4 blocks"
+        dpg.get_item_configuration(tool.window)["label"] == "CFG — _loop  ·  4 blocks  ·  builtin"
     )
     assert dpg.get_value(tool.status_tag) == (
-        "4 blocks  ·  read-only (nodes fixed)  ·  drag canvas to pan  ·  "
+        "4 blocks  ·  builtin  ·  read-only (nodes fixed)  ·  drag canvas to pan  ·  "
         "wheel zooms  ·  Esc close"
     )
     assert dpg.get_item_type(ctl.editor_tag) == "mvAppItemType::mvNodeEditor"
@@ -612,3 +612,170 @@ def test_find_graph_tool_matching(dpg_context) -> None:
     assert find("callflow", "/x/t.bin", "_helper") is None
     assert find("callflow", "/x/other.bin", "_main") is None
     assert find("cfg", "/x/t.bin", "_main") is None
+
+
+# ── SMDA analysis worker in the Disassembly window ────────────────────────────
+
+
+def _fake_analysis():
+    from test_smda_cfg import FakeBlock, FakeFunction, FakeIns, FakeReport
+
+    from cheerleader.libs.smda_cfg import SmdaAnalysis
+
+    head = [FakeIns(BASE + 4 * i, NOP, "nop") for i in range(3)]
+    fn = FakeFunction(
+        BASE,
+        [
+            FakeBlock(BASE, head + [FakeIns(BASE + 12, NOP, "b.eq", f"#0x{BASE + 0x14:x}")], [BASE + 0x10, BASE + 0x14]),
+            FakeBlock(BASE + 0x10, [FakeIns(BASE + 0x10, NOP, "ret")], []),
+            FakeBlock(BASE + 0x14, [FakeIns(BASE + 0x14, NOP, "ret")], []),
+        ],
+        name="_smda_main",
+    )
+    report = FakeReport([fn])
+    report.architecture = "aarch64"
+    return SmdaAnalysis(report)
+
+
+@pytest.fixture
+def smda_engine(monkeypatch):
+    """CFG engine "auto" with SMDA stubbed to return a fake analysis."""
+    from cheerleader.gui import disasm as disasm_mod
+    from cheerleader.libs import smda_cfg
+
+    analysis = _fake_analysis()
+    monkeypatch.setattr(smda_cfg, "smda_available", lambda: True)
+    monkeypatch.setattr(smda_cfg, "analyze", lambda info: analysis)
+    disasm_mod.set_cfg_engine_override("auto")
+    return analysis
+
+
+def test_disasm_smda_analysis_lands(dpg_context, tmp_path, smda_engine) -> None:
+    path = _macho_text(tmp_path)
+    app = GuiApp()
+    app.current_file = path
+    app.current_info = _info(path)
+    open_disassembly(app, path)
+    ctl = app.tools[0].controller
+    assert ctl.cfg_engine == "auto"
+    _settle(app, ctl)  # listing
+    assert ctl.busy.op == "analysing"
+    assert dpg.get_value(ctl.status_tag).endswith("│  SMDA analysing…")
+    _settle(app, ctl)  # analysis
+    assert ctl.busy.op is None
+    assert ctl.call_graph is ctl.smda_graph and ctl.call_graph.analysis is smda_engine
+    assert dpg.get_value(ctl.status_tag).endswith("│  SMDA: 1 functions")
+
+    # the stripped fixture now resolves functions through SMDA
+    ctl._open_cfg()
+    cfg_tool = app.tools[-1]
+    assert cfg_tool.controller.view_kind == "cfg"
+    assert cfg_tool.controller.func_name == "_smda_main"
+    assert dpg.get_item_configuration(cfg_tool.window)["label"].endswith("3 blocks  ·  smda")
+    cfg = cfg_tool.controller.cfg
+    assert cfg.blocks[BASE].succs == [(BASE + 0x14, "cond"), (BASE + 0x10, "fall")]
+    # listing rows (capstone text) are reused for matching instructions
+    assert cfg.blocks[BASE].instrs[0] is ctl.grid.instrs()[0]
+
+
+def test_disasm_smda_not_rerun_on_section_switch(dpg_context, tmp_path, smda_engine) -> None:
+    path = _macho_text(tmp_path)
+    app = GuiApp()
+    app.current_file = path
+    app.current_info = _info(path)
+    open_disassembly(app, path)
+    ctl = app.tools[0].controller
+    _settle(app, ctl)
+    _settle(app, ctl)
+    graph = ctl.smda_graph
+    ctl._start_disasm(0)
+    _settle(app, ctl)
+    assert ctl.busy.op is None  # no second analysis
+    assert ctl.call_graph is graph
+
+
+def test_disasm_smda_restarts_after_section_switch(dpg_context, tmp_path, smda_engine) -> None:
+    """A section pick during the analysis supersedes it; the analysis is
+    started again once the new listing lands."""
+    path = _macho_text(tmp_path)
+    app = GuiApp()
+    app.current_file = path
+    app.current_info = _info(path)
+    open_disassembly(app, path)
+    ctl = app.tools[0].controller
+    _settle(app, ctl)
+    first = ctl.busy.worker
+    assert ctl.busy.op == "analysing"
+    ctl._start_disasm(0)
+    assert first.cancel.cancelled
+    _settle(app, ctl)  # new listing; the superseded analysis event is dropped
+    assert ctl.busy.op == "analysing" and ctl.busy.worker is not first
+    _settle(app, ctl)
+    assert ctl.call_graph is ctl.smda_graph is not None
+
+
+def test_disasm_smda_escape_cancels_analysis(dpg_context, tmp_path, smda_engine) -> None:
+    path = _macho_text(tmp_path)
+    app = GuiApp()
+    app.current_file = path
+    app.current_info = _info(path)
+    open_disassembly(app, path)
+    ctl = app.tools[0].controller
+    _settle(app, ctl)
+    assert ctl.busy.op == "analysing"
+    ctl._on_escape()
+    _settle(app, ctl)  # the cancelled completion is dropped
+    assert ctl.smda_graph is None
+    assert dpg.get_value(ctl.status_tag).endswith(
+        "SMDA analysis cancelled — linear-sweep CFG in use"
+    )
+
+
+def test_disasm_smda_failure_reported(dpg_context, tmp_path, monkeypatch) -> None:
+    from cheerleader.gui import disasm as disasm_mod
+    from cheerleader.libs import smda_cfg
+
+    monkeypatch.setattr(smda_cfg, "smda_available", lambda: True)
+    monkeypatch.setattr(smda_cfg, "analyze", lambda info: "SMDA analysis failed: boom")
+    disasm_mod.set_cfg_engine_override("smda")
+    path = _macho_text(tmp_path)
+    app = GuiApp()
+    app.current_file = path
+    app.current_info = _info(path)
+    open_disassembly(app, path)
+    ctl = app.tools[0].controller
+    _settle(app, ctl)
+    _settle(app, ctl)
+    assert dpg.get_value(ctl.status_tag).endswith("│  SMDA analysis failed: boom")
+    ctl._open_cfg()  # forced engine: no linear-sweep fallback
+    assert dpg.get_value(ctl.status_tag) == "SMDA unavailable: SMDA analysis failed: boom"
+    assert len(app.tools) == 1
+
+
+def test_cfg_engine_override_roundtrip() -> None:
+    from cheerleader.gui import disasm as disasm_mod
+
+    disasm_mod.set_cfg_engine_override("smda")
+    assert disasm_mod.cfg_engine_override() == "smda"
+    assert disasm_mod.cfg_engine_available("builtin")
+    assert disasm_mod.cfg_engine_available("auto")
+    with pytest.raises(ValueError):
+        disasm_mod.set_cfg_engine_override("ghidra")
+
+
+def test_cfg_window_tail_pin_named(dpg_context) -> None:
+    cfg = ControlFlowGraph(
+        "_f",
+        0x100,
+        {0x100: CFGBlock(0x100, [_insn(0x100, "b", "#0x900")], [(0x900, "tail")])},
+        0x100,
+        source="smda",
+        ext_names={0x900: "_far"},
+    )
+    app = GuiApp()
+    open_cfg(app, "/x/t.bin", cfg)
+    ctl = app.tools[0].controller
+    pin = f"{ctl.ns}-out-{0x100}-0"
+    text = dpg.get_value(dpg.get_item_children(pin, 1)[0])
+    assert text == "tail → _far (external)"
+    assert _links(ctl) == []  # out-of-function targets are never linked

@@ -22,6 +22,8 @@ _EDGE_STYLE = {
     "fall":     ("green",   "fall"),
     "cond":     ("yellow",  "cond"),
     "jump":     ("blue",    "jump"),
+    "switch":   ("magenta", "switch"),
+    "tail":     ("cyan",    "tail"),
     "indirect": ("dim",     "indirect"),
     "ret":      ("red",     "ret"),
 }
@@ -132,10 +134,14 @@ def _render_cfg(cfg: ControlFlowGraph) -> str:
             color, label = _EDGE_STYLE.get(etype, ("dim", etype))
             if etype == "ret" or etype == "indirect":
                 lines.append(f"{prefix} [{color}]{label}[/{color}]")
+            elif etype == "tail" or tgt not in cfg.blocks:
+                lines.append(
+                    f"{prefix} [{color}]{label}[/{color}]"
+                    f"  →  {_esc_markup(cfg.target_label(tgt))}  [dim]0x{tgt:x} (external)[/dim]"
+                )
             else:
-                tgt_num = block_idx.get(tgt)
-                tgt_s = f"Block #{tgt_num}" if tgt_num else f"0x{tgt:x} (external)"
-                back = " [dim](back-edge)[/dim]" if tgt <= addr and tgt in cfg.blocks else ""
+                tgt_s = f"Block #{block_idx[tgt]}"
+                back = " [dim](back-edge)[/dim]" if tgt <= addr else ""
                 lines.append(
                     f"{prefix} [{color}]{label}[/{color}]"
                     f"  →  {tgt_s}  [dim]0x{tgt:x}[/dim]{back}"

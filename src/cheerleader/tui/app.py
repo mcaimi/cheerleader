@@ -117,6 +117,7 @@ class DisasmApp(_CheerApp):
         path: str,
         env_file: str | None = None,
         disasm_engine: str = "objdump",
+        cfg_engine: str = "auto",
     ) -> None:
         super().__init__(path)
         self._slice = 0
@@ -124,6 +125,7 @@ class DisasmApp(_CheerApp):
         self._slices: list[tuple[int, str]] = []
         self._env_file = env_file
         self._disasm_engine = disasm_engine
+        self._cfg_engine = cfg_engine
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -136,8 +138,12 @@ class DisasmApp(_CheerApp):
             yield SymbolsTab()
             yield ExportsTab()
             yield ChainedFixupsTab()
-            yield DisasmTab(disasm_engine=self._disasm_engine)
-            yield FuncReversingTab(env_file=self._env_file, disasm_engine=self._disasm_engine)
+            yield DisasmTab(disasm_engine=self._disasm_engine, cfg_engine=self._cfg_engine)
+            yield FuncReversingTab(
+                env_file=self._env_file,
+                disasm_engine=self._disasm_engine,
+                cfg_engine=self._cfg_engine,
+            )
         yield Footer()
 
     def on_mount(self) -> None:
@@ -254,6 +260,7 @@ def build_app(
     hex_mode: bool = False,
     hex_compare: str | None = None,
     disasm_engine: str = "objdump",
+    cfg_engine: str = "auto",
 ) -> App:
     """Construct the App for the requested launch mode.
 
@@ -265,4 +272,6 @@ def build_app(
         return HexCompareApp(path, hex_compare)
     if hex_mode:
         return HexEditorApp(path)
-    return DisasmApp(path, env_file=env_file, disasm_engine=disasm_engine)
+    return DisasmApp(
+        path, env_file=env_file, disasm_engine=disasm_engine, cfg_engine=cfg_engine
+    )

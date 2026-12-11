@@ -20,6 +20,12 @@ Flow (TUI parity):
 * ``Esc`` cancels a running disassembly;
 * ``c`` opens the call-flow tree and ``f`` the control-flow graph for the
   cursor's function (:mod:`cheerleader.gui.callflow`, D4);
+* after the first listing lands, a whole-binary SMDA analysis runs on a
+  second worker (``EventKind.ANALYSIS_DONE``) when the CFG engine choice
+  allows it; its call graph then replaces the listing-derived one, giving
+  exact function extents, resolved jump tables and stripped-binary
+  function discovery. Until then (or without SMDA) the linear-sweep
+  builder serves ``c`` / ``f``;
 
 The view is read-only (`dirty_edit_count() == 0`); the window holds its own
 ``BinaryInfo`` snapshot like every inspector view.
@@ -46,11 +52,11 @@ from cheerleader.gui.tooling import (
 )
 from cheerleader.gui.views import file_offset_of
 from cheerleader.gui.workers import BusyTracker, EventKind, WorkerHandle, start_worker
+from cheerleader.libs import smda_cfg
 from cheerleader.libs.cfg import (
     CallGraph,
     build_call_graph,
-    build_cfg,
-    slice_function_instrs,
+    resolve_cfg,
 )
 from cheerleader.libs.disasm import disassemble_section
 from cheerleader.libs.types import BinaryInfo, DisasmInstruction
@@ -107,6 +113,40 @@ def set_engine_override(name: str) -> None:
     if name not in ("auto", "capstone", "objdump"):
         raise ValueError(f"unknown engine override: {name!r}")
     _OVERRIDE = name
+
+
+# CFG engine (Disassembler ▸ CFG engine radio): see smda_cfg.CFG_ENGINES.
+_CFG_OVERRIDE: str = "auto"
+
+
+def cfg_engine_available(name: str) -> bool:
+    """Whether the CFG engine *name* can run in this process."""
+    if name == "smda":
+        return smda_cfg.smda_available()
+    return name in ("auto", "builtin")
+
+
+def set_cfg_engine_override(name: str) -> None:
+    """Set the CFG engine choice (``auto``/``smda``/``builtin``). Applies to
+    newly opened disassembly views."""
+    global _CFG_OVERRIDE
+    if name not in smda_cfg.CFG_ENGINES:
+        raise ValueError(f"unknown CFG engine: {name!r}")
+    _CFG_OVERRIDE = name
+
+
+def cfg_engine_override() -> str:
+    """The current CFG engine choice (``"auto"`` until the menu changes it)."""
+    return _CFG_OVERRIDE
+
+
+def cfg_engine_label() -> str:
+    """CFG engine as shown to the user: ``Auto (smda)``, ``builtin``,
+    ``smda (unavailable)``."""
+    choice = _CFG_OVERRIDE
+    if choice == "auto":
+        return f"Auto ({'smda' if smda_cfg.smda_available() else 'builtin'})"
+    return choice if cfg_engine_available(choice) else f"{choice} (unavailable)"
 
 
 def engine_override() -> str:
@@ -210,6 +250,13 @@ class DisasmController(ReadOnlyController):
         self.sections: list[tuple[str, str]] = []
         self._labels: list[str] = []  # combo items, parallel to sections
         self.call_graph: CallGraph | None = None
+        # SMDA call graph of the whole binary (analysis attached); replaces
+        # each section's listing-derived graph once it lands.
+        self.smda_graph: CallGraph | None = None
+        self.cfg_engine = cfg_engine_override()  # fixed per view
+        self.analysis_msg = ""  # status suffix: progress / result / failure
+        self._analysis_tried = False
+        self._status_base = ""
         self._current_index: int | None = None
         self.busy = BusyTracker()  # exclusive in-flight disassembly
         self._dialog: PromptDialog | None = None  # Go to address
@@ -253,6 +300,11 @@ class DisasmController(ReadOnlyController):
         self._current_index = index
         seg, sect = self.sections[index]
         if self.busy.worker is not None:
+            if self.busy.op == "analysing":
+                # superseded, not refused: rerun after the new listing (the
+                # orphaned run still fills the shared cache)
+                self._analysis_tried = False
+                self.analysis_msg = ""
             self.busy.worker.cancel.cancel()  # superseded run
         dpg.set_value(self.status_tag, f"Disassembling {seg},{sect}…")
 
@@ -279,9 +331,53 @@ class DisasmController(ReadOnlyController):
             "disassembling", start_worker(_job, name=f"gui-disasm-{self.ns}")
         )
 
+    def _start_analysis(self) -> None:
+        """Run (or fetch the cached) SMDA analysis on a worker; the result
+        lands as ``EventKind.ANALYSIS_DONE``."""
+        self._analysis_tried = True
+        info = self.info
+        self.analysis_msg = "SMDA analysing…"
+
+        def _job(handle: WorkerHandle) -> None:
+            try:
+                result = smda_cfg.analyze(info)
+                graph = (
+                    result.call_graph(info)
+                    if isinstance(result, smda_cfg.SmdaAnalysis)
+                    else None
+                )
+            except Exception as e:  # noqa: BLE001 - fail soft into the status strip
+                result, graph = f"SMDA analysis failed: {e}", None
+            self.app.bridge.post(0, EventKind.ANALYSIS_DONE, (result, graph), handle)
+
+        self.busy.start("analysing", start_worker(_job, name=f"gui-smda-{self.ns}"))
+
+    def _refresh_status(self) -> None:
+        if not self._status_base:
+            return
+        suffix = f"  │  {self.analysis_msg}" if self.analysis_msg else ""
+        dpg.set_value(self.status_tag, self._status_base + suffix)
+
+    def _on_analysis_done(self, result, graph: CallGraph | None) -> None:
+        if graph is None:
+            self.analysis_msg = str(result)
+        else:
+            self.smda_graph = graph
+            if self.grid.instrs():
+                self.call_graph = graph
+            self.analysis_msg = f"SMDA: {result.num_functions:,} functions"
+            if result.note:
+                self.analysis_msg += f" ({result.note})"
+        self._refresh_status()
+
     def on_event(self, event) -> None:
-        """Handle the disassembly worker's completion (stale runs dropped)."""
-        if event.kind not in (EventKind.DISASM_DONE, EventKind.FAILED):
+        """Handle the disassembly / analysis workers' completions (stale
+        runs dropped)."""
+        if event.kind not in (
+            EventKind.DISASM_DONE,
+            EventKind.ANALYSIS_DONE,
+            EventKind.FAILED,
+        ):
             return
         if self.busy.is_stale(event.worker) or event.worker.cancel.cancelled:
             return  # superseded or Esc-cancelled run — never lands
@@ -289,8 +385,11 @@ class DisasmController(ReadOnlyController):
         if event.kind is EventKind.FAILED:
             dpg.set_value(self.status_tag, str(event.payload))
             return
+        if event.kind is EventKind.ANALYSIS_DONE:
+            self._on_analysis_done(*event.payload)
+            return
         seg, sect, instrs, graph = event.payload
-        self.call_graph = graph
+        self.call_graph = (self.smda_graph or graph) if instrs else graph
         self.grid.set_instrs(instrs, arch=self.info.arch)
         if not instrs:
             engine = pick_engine()
@@ -301,11 +400,17 @@ class DisasmController(ReadOnlyController):
             )
             dpg.set_value(self.status_tag, f"No output — {reason}")
             return
-        dpg.set_value(
-            self.status_tag,
+        self._status_base = (
             f"{seg},{sect}  {len(instrs):,} instructions  │  C call flow · F cfg"
-            " · right-click for more",
+            " · right-click for more"
         )
+        if (
+            self.smda_graph is None
+            and not self._analysis_tried
+            and smda_cfg.use_smda(self.cfg_engine, self.info)
+        ):
+            self._start_analysis()
+        self._refresh_status()
 
     # ── keys: Esc cancel, c call-flow, f CFG ──────────────────────────────
 
@@ -434,9 +539,14 @@ class DisasmController(ReadOnlyController):
 
     def _on_escape(self, *_args) -> None:
         if self.busy.worker is not None:
+            analysing = self.busy.op == "analysing"
             self.busy.worker.cancel.cancel()
             self.busy.clear()
-            dpg.set_value(self.status_tag, "Disassembly cancelled — pick a section")
+            if analysing:
+                self.analysis_msg = "SMDA analysis cancelled — linear-sweep CFG in use"
+                self._refresh_status()
+            else:
+                dpg.set_value(self.status_tag, "Disassembly cancelled — pick a section")
 
     # ── c / f: call-flow + CFG windows (TUI DisasmTab parity) ─────────────
 
@@ -477,18 +587,34 @@ class DisasmController(ReadOnlyController):
             open_call_flow(self.app, self.path, graph, func_name, info=self.info)
 
     def _open_cfg(self, *_args) -> None:
-        """``f``: slice the cursor's function and open its CFG window."""
-        found = self._cursor_function()
-        if found is None:
+        """``f``: open the CFG window for the cursor's function."""
+        graph = self.call_graph
+        if graph is None:
+            dpg.set_value(self.status_tag, "Disassemble a section first")
             return
-        graph, func_name, func_addr = found
-        _, next_addr = graph.func_range(func_addr)
-        func_instrs = slice_function_instrs(self.grid.instrs(), func_addr, next_addr)
-        if not func_instrs:
-            dpg.set_value(self.status_tag, "No instructions found for this function")
+        addr = self._cursor_addr()
+        if addr is None:
+            dpg.set_value(self.status_tag, "Select an instruction row")
             return
-        cfg = build_cfg(func_instrs, func_name, func_addr)
-        open_cfg(self.app, self.path, cfg, info=self.info)
+        analysing = self.busy.op == "analysing"
+        forced = self.cfg_engine == "smda"
+        if forced and self.smda_graph is None:
+            dpg.set_value(
+                self.status_tag,
+                "SMDA analysis still running — try again shortly"
+                if analysing
+                else f"SMDA unavailable: {self.analysis_msg or 'no analysis'}",
+            )
+            return
+        result = resolve_cfg(graph, self.grid.instrs(), addr, allow_builtin=not forced)
+        if isinstance(result, str):
+            if analysing:
+                result += " (SMDA analysis still running)"
+            dpg.set_value(self.status_tag, result)
+            return
+        if result.source == "builtin" and analysing:
+            result.note = "SMDA analysis still running — linear-sweep CFG shown"
+        open_cfg(self.app, self.path, result, info=self.info)
 
     def shutdown(self) -> None:
         super().shutdown()
